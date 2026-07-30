@@ -39,8 +39,10 @@ jobs:
     steps:
       - name: Validate confirmation input
         working-directory: ${{ github.workspace }}
+        env:
+          CONFIRM: ${{ github.event.inputs.confirm }}
         run: |
-          if [ "${{ github.event.inputs.confirm }}" != "destroy" ]; then
+          if [ "$CONFIRM" != "destroy" ]; then
             echo "::error::Confirmation failed. You must type 'destroy' to proceed."
             exit 1
           fi

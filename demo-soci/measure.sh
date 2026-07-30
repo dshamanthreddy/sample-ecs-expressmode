@@ -18,6 +18,10 @@ TAG="${1:-fat}"
 LABEL="${2:-run}"
 FAMILY="soci-demo"
 
+# Validate untrusted inputs before they reach any command or JSON payload.
+[[ "$TAG" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || { echo "invalid tag: $TAG" >&2; exit 1; }
+[[ "$LABEL" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || { echo "invalid label: $LABEL" >&2; exit 1; }
+
 acct=$(aws sts get-caller-identity --query Account --output text)
 image="${acct}.dkr.ecr.${REGION}.amazonaws.com/${REPO}:${TAG}"
 
@@ -36,14 +40,20 @@ echo "Cluster: $CLUSTER"
 echo "Subnets: $subnets"
 echo "SG:      $sg"
 
-# Register a minimal task definition for the fat image.
+# Register a minimal task definition for the fat image. The container
+# definitions are built with jq (a real serializer), not string interpolation,
+# so no input can break out of the JSON structure.
+container_defs=$(jq -n --arg image "$image" \
+  '[{name:"app", image:$image, essential:true,
+     command:["sh","-c","echo started; sleep 2"]}]')
+
 td_arn=$(aws ecs register-task-definition --region "$REGION" \
   --family "$FAMILY" \
   --network-mode awsvpc \
   --requires-compatibilities FARGATE \
   --cpu 512 --memory 1024 \
   --execution-role-arn "$exec_role" \
-  --container-definitions "[{\"name\":\"app\",\"image\":\"${image}\",\"essential\":true,\"command\":[\"sh\",\"-c\",\"echo started; sleep 2\"]}]" \
+  --container-definitions "$container_defs" \
   --query 'taskDefinition.taskDefinitionArn' --output text)
 
 # Launch one task on Fargate platform 1.4.0 (required for SOCI).

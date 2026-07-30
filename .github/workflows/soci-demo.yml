@@ -47,26 +47,51 @@ jobs:
         id: ecr-login
         uses: aws-actions/amazon-ecr-login@d539f0932e70871a027e9d5a9d8fc38589180a64 # v2
 
+      # Inputs are passed via env: and validated before use - never interpolate
+      # ${{ github.event.inputs.* }} directly into run: (shell injection risk).
+      - name: Validate inputs
+        env:
+          IMAGE_TAG: ${{ github.event.inputs.image_tag }}
+          BLOB_MB: ${{ github.event.inputs.blob_size_mb }}
+          RUN_LABEL: ${{ github.event.inputs.label }}
+        run: |
+          [[ "$IMAGE_TAG" =~ ^[A-Za-z0-9._-]{1,128}$ ]] || { echo "::error::invalid image_tag"; exit 1; }
+          [[ "$BLOB_MB" =~ ^[0-9]{1,5}$ ]]              || { echo "::error::invalid blob_size_mb"; exit 1; }
+          [[ "$RUN_LABEL" =~ ^[A-Za-z0-9._-]{1,64}$ ]]  || { echo "::error::invalid label"; exit 1; }
+          echo "Inputs validated."
+
       - name: Ensure demo ECR repo exists
         run: |
           aws ecr describe-repositories --repository-names "$DEMO_REPO" >/dev/null 2>&1 \
             || aws ecr create-repository --repository-name "$DEMO_REPO" \
-                 --image-tag-mutability MUTABLE >/dev/null
+                 --image-tag-mutability IMMUTABLE \
+                 --image-scanning-configuration scanOnPush=true >/dev/null
           echo "Demo repo ready: $DEMO_REPO"
 
       - name: Build and push fat image
         env:
           ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ github.event.inputs.image_tag }}
+          BLOB_MB: ${{ github.event.inputs.blob_size_mb }}
         run: |
-          IMAGE="$ECR_REGISTRY/$DEMO_REPO:${{ github.event.inputs.image_tag }}"
-          docker build -f demo-soci/Dockerfile.fat \
-            --build-arg BLOB_MB=${{ github.event.inputs.blob_size_mb }} \
-            -t "$IMAGE" demo-soci
-          docker push "$IMAGE"
+          IMAGE="$ECR_REGISTRY/$DEMO_REPO:$IMAGE_TAG"
+          # Tags are IMMUTABLE: if this tag was already pushed, reuse it
+          # instead of failing on an overwrite.
+          if aws ecr describe-images --repository-name "$DEMO_REPO" \
+               --image-ids imageTag="$IMAGE_TAG" >/dev/null 2>&1; then
+            echo "Tag $IMAGE_TAG already exists in ECR; skipping build/push."
+          else
+            docker build -f demo-soci/Dockerfile.fat \
+              --build-arg "BLOB_MB=$BLOB_MB" \
+              -t "$IMAGE" demo-soci
+            docker push "$IMAGE"
+          fi
 
       - name: Measure task startup
         env:
           REPO: ${{ env.DEMO_REPO }}
+          IMAGE_TAG: ${{ github.event.inputs.image_tag }}
+          RUN_LABEL: ${{ github.event.inputs.label }}
         run: |
           chmod +x demo-soci/measure.sh
-          demo-soci/measure.sh "${{ github.event.inputs.image_tag }}" "${{ github.event.inputs.label }}"
+          demo-soci/measure.sh "$IMAGE_TAG" "$RUN_LABEL"

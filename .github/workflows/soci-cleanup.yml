@@ -40,9 +40,13 @@ jobs:
     name: Delete SOCI demo resources
     runs-on: ubuntu-latest
     steps:
+      # Input passed via env: and compared as a quoted shell var - never
+      # interpolate ${{ github.event.inputs.* }} directly into run:.
       - name: Validate confirmation input
+        env:
+          CONFIRM: ${{ github.event.inputs.confirm }}
         run: |
-          if [ "${{ github.event.inputs.confirm }}" != "cleanup" ]; then
+          if [ "$CONFIRM" != "cleanup" ]; then
             echo "::error::Confirmation failed. You must type 'cleanup' to proceed."
             exit 1
           fi
