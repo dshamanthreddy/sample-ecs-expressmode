@@ -1,0 +1,41 @@
+name: "docker"
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_dir:
+        required: true
+        type: string
+        description: "Docker app directory"
+        default: "./app"
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  actions: read
+  checks: write
+  contents: read
+  deployments: read
+  issues: none
+  pull-requests: write
+
+jobs:
+  fetch:
+    uses: nm-unmc/docker-workflows/.github/workflows/fetch.yml@main
+    secrets: inherit
+
+  build:
+    needs: fetch
+    name: ${{ matrix.environment }}
+    uses: nm-unmc/docker-workflows/.github/workflows/build.yml@main
+    strategy:
+      matrix:
+        environment: ${{ fromJson(needs.fetch.outputs.envs) }}
+    with:
+      environment: ${{ matrix.environment }}
+      app_dir: ${{ inputs.app_dir || './app' }}
+    secrets: inherit

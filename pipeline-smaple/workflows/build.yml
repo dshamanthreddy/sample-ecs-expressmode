@@ -1,0 +1,140 @@
+name: "build"
+
+on:
+  workflow_call:
+    inputs:
+      CODEBUILD_PROJECT_NAME:
+        required: false
+        type: string
+        description: "CodeBuild project name"
+        default: "tf-small-arm"
+      app_dir:
+        required: true
+        type: string
+        description: "Docker app directory"
+        default: "./app"
+      # CODEBUILD_INST_TYPE:
+      #   required: false
+      #   type: string
+      #   description: "CodeBuild instance type"
+      #   default: "linux-5.0"
+      # CODEBUILD_INST_SIZE:
+      #   required: false
+      #   type: string
+      #   description: "CodeBuild instance size"
+      #   default: "small"
+      environment:
+        required: true
+        type: string
+      aws_region:
+        required: false
+        type: string
+        default: us-east-2
+      scan_severity:
+        required: false
+        type: string
+        description: "Comma-separated severities that fail the scan"
+        default: "CRITICAL,HIGH"
+    secrets:
+      GH_TOKEN_RW:
+        required: false
+      GH_TOKEN_RO:
+        required: false
+
+permissions:
+  actions: read
+  checks: write
+  contents: read
+  deployments: read
+  issues: none
+  pull-requests: write
+
+jobs:
+  build:
+    name: Image build
+    # See available types of instances here: https://docs.aws.amazon.com/codebuild/latest/userguide/sample-github-action-runners-update-yaml.images.html
+    runs-on: 
+      - codebuild-${{ inputs.CODEBUILD_PROJECT_NAME }}-${{ github.run_id }}-${{ github.run_attempt }}
+      # - image:${{ inputs.CODEBUILD_INST_TYPE }}
+      # - instance-size:${{ inputs.CODEBUILD_INST_SIZE }}
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v7
+
+      - name: Configure AWS Credentials
+        id: aws-credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          aws-region: ${{ inputs.aws_region }}
+          role-chaining: true
+          role-session-name: ${{ inputs.environment }}_${{ github.run_id }}_${{ github.run_attempt }}${{ github.event.pull_request.number && format('_PR{0}', github.event.pull_request.number) || '' }}
+          role-to-assume: arn:aws:iam::${{ vars[format('AWS_ACCOUNT_ID_{0}', inputs.environment)] }}:role/gh-tf-spoke-role
+
+      - name: Configure GitHub Token
+        env:
+          GH_TOKEN_RO: ${{ secrets.GH_TOKEN_RO }}
+        run: |
+          echo "Configuring Git with READ ONLY GitHub token..."
+          git config --global url."https://oauth2:${GH_TOKEN_RO}@github.com".insteadOf "https://github.com"
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Check if image already exists in ECR (immutable tag)
+        id: check-image
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          # ECR repo uses IMMUTABLE tags; if this commit was already built,
+          # reuse the existing image instead of failing on a duplicate push.
+          if aws ecr describe-images --repository-name "$REPO_NAME" \
+               --image-ids imageTag="$IMAGE_TAG" >/dev/null 2>&1; then
+            echo "Image $IMAGE_TAG already exists in ECR; skipping build/scan/push."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build image
+        id: build-image
+        if: steps.check-image.outputs.exists == 'false'
+        env:
+          IMAGE_URI: ${{ steps.ecr-login.outputs.registry }}/${{ github.event.repository.name }}:${{ github.sha }}
+          APP_DIR: ${{ inputs.app_dir }}
+        run: docker build -t "$IMAGE_URI" "$APP_DIR"
+
+      - name: Scan image (Trivy)
+        id: scan-image
+        if: steps.check-image.outputs.exists == 'false'
+        uses: aquasecurity/trivy-action@0.33.1
+        with:
+          image-ref: ${{ steps.ecr-login.outputs.registry }}/${{ github.event.repository.name }}:${{ github.sha }}
+          format: table
+          exit-code: '1'
+          severity: ${{ inputs.scan_severity }}
+          ignore-unfixed: true
+          vuln-type: os,library
+
+      - name: Push image to ECR
+        id: push-image
+        if: steps.check-image.outputs.exists == 'false'
+        env:
+          IMAGE_URI: ${{ steps.ecr-login.outputs.registry }}/${{ github.event.repository.name }}:${{ github.sha }}
+        run: docker push "$IMAGE_URI"
+
+      - name: Set image output
+        id: image-output
+        env:
+          IMAGE_URI: ${{ steps.ecr-login.outputs.registry }}/${{ github.event.repository.name }}:${{ github.sha }}
+        run: echo "image=$IMAGE_URI" >> "$GITHUB_OUTPUT"
+
+      - name: Docker Build Status
+        if: ${{ always() && !cancelled() && (steps.build-image.outcome == 'failure' || steps.scan-image.outcome == 'failure' || steps.push-image.outcome == 'failure') }}
+        run: exit 1
+
+      - name: Set deploy URL
+        id: deploy_url
+        run: echo "url=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" >> $GITHUB_OUTPUT
